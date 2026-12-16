@@ -6,12 +6,12 @@ let transporte;
 const configurado = () => process.env.BREVO_API_KEY || (process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD);
 
 /** Envio por HTTPS (Brevo). Sirve donde el hosting bloquea SMTP (p. ej. Render gratis). */
-async function enviarPorBrevo({ para, asunto, html }) {
+async function enviarPorBrevo({ para, asunto, html, adjuntos = [] }) {
   const remitente = process.env.MAIL_FROM || process.env.GMAIL_USER;
   const r = await fetch("https://api.brevo.com/v3/smtp/email", {
     method: "POST",
     headers: { "api-key": process.env.BREVO_API_KEY, "Content-Type": "application/json", accept: "application/json" },
-    body: JSON.stringify({ sender: { name: "LABFICAT SENA", email: remitente }, to: [{ email: para }], replyTo: { email: process.env.MAIL_REPLY_TO || remitente }, subject: asunto, htmlContent: html }),
+    body: JSON.stringify({ sender: { name: "LABFICAT SENA", email: remitente }, to: [{ email: para }], replyTo: { email: process.env.MAIL_REPLY_TO || remitente }, subject: asunto, htmlContent: html, ...(adjuntos.length ? { attachment: adjuntos.map((a) => ({ name: a.nombre, content: a.buffer.toString("base64") })) } : {}) }),
     signal: AbortSignal.timeout(20000),
   });
   if (!r.ok) throw new Error(`Brevo ${r.status}: ${(await r.text()).slice(0, 200)}`);
@@ -21,7 +21,7 @@ function getTransporte() {
   if (!transporte) transporte = nodemailer.createTransport({ service: "gmail", auth: { user: process.env.GMAIL_USER, pass: process.env.GMAIL_APP_PASSWORD } });
   return transporte;
 }
-export const urlSistema = (hash = "") => `${process.env.BASE_URL || "http://localhost:4500"}/${hash}`;
+export const urlSistema = (hash = "") => `${process.env.BASE_URL || process.env.RENDER_EXTERNAL_URL || "http://localhost:4500"}/${hash}`;
 
 /** Bloque con los datos de contacto del laboratorio (van en los correos al cliente). */
 const contactoLab = () => `
@@ -32,10 +32,14 @@ const contactoLab = () => `
 /**
  * Envia un correo (unico canal) y guarda una fila en Notificaciones.
  * El cuerpo es SOLO un aviso con enlace: nunca cedula, valores, resultados ni adjuntos.
- * Excepciones permitidas por diseno: clave inicial y codigos de verificacion.
+ * Excepciones permitidas por diseno: clave inicial, codigos de verificacion y la cotizacion PDF en todos los correos a Produccion de Centro.
  * Modo simulado si faltan las claves de correo (imprime en consola).
  */
-export async function enviarCorreo({ para, asunto, titulo, parrafos = [], boton, tipo, id_cliente = null, id_usuario = null, tabla_referencia, id_referencia, incluirContacto = true }) {
+/** Fecha y hora al final del asunto: evita que el correo agrupe varios avisos en una sola conversacion. */
+const sello = () => new Intl.DateTimeFormat("es-CO", { timeZone: "America/Bogota", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).format(new Date()).replace(",", "");
+
+export async function enviarCorreo({ para, asunto, titulo, parrafos = [], boton, tipo, id_cliente = null, id_usuario = null, tabla_referencia, id_referencia, incluirContacto = true, adjuntos = [] }) {
+  asunto = `${asunto} · ${sello()}`;
   const html = `<div style="font-family:Arial,sans-serif;max-width:520px;color:#1b2a22">
     <h2 style="color:#2e7d00;margin:0 0 12px">${esc(titulo)}</h2>
     ${parrafos.map((p) => `<p style="line-height:1.5">${p}</p>`).join("")}
@@ -47,10 +51,11 @@ export async function enviarCorreo({ para, asunto, titulo, parrafos = [], boton,
       console.log(`\n[CORREO SIMULADO] Para: ${para}\nAsunto: ${asunto}\n${html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ")}\n${boton ? "Enlace: " + boton.url : ""}\n`);
       return await Notificacion.create({ ...noti, estado_envio: "simulado" });
     }
-    if (process.env.BREVO_API_KEY) await enviarPorBrevo({ para, asunto, html });
+    if (process.env.BREVO_API_KEY) await enviarPorBrevo({ para, asunto, html, adjuntos });
     else await getTransporte().sendMail({
       from: `"LABFICAT SENA" <${process.env.GMAIL_USER}>`, to: para, subject: asunto, html,
       replyTo: process.env.MAIL_REPLY_TO || "labficat@sena.edu.co",
+      attachments: adjuntos.map((a) => ({ filename: a.nombre, content: a.buffer })),
     });
     return await Notificacion.create({ ...noti, estado_envio: "enviado" });
   } catch (e) {

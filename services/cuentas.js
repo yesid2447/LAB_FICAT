@@ -1,38 +1,39 @@
 import bcrypt from "bcryptjs";
 import { Usuario, Rol } from "../models/seguridad.js";
-import { generarClave } from "../helpers/utils.js";
+import { Cliente } from "../models/negocio.js";
+import { esc } from "../helpers/utils.js";
 import { enviarCorreo, urlSistema } from "./correo.js";
 
-/**
- * Crea la cuenta del cliente (la crea el laboratorista). La clave inicial la genera el sistema,
- * se envia al cliente por correo y se devuelve al laboratorista (puede verla). No es temporal.
- */
-export async function crearCuentaCliente(cliente) {
+export const CLAVE_MINIMA = 8;
+export const labCorreo = () => process.env.LAB_CORREO || "labficat@sena.edu.co";
+
+export function errorClave(clave, confirmacion) {
+  if (String(clave || "").length < CLAVE_MINIMA) return `La contraseña debe tener al menos ${CLAVE_MINIMA} caracteres`;
+  if (clave !== confirmacion) return "Las contraseñas no coinciden";
+  return null;
+}
+
+/** La contrasena la escribe el propio usuario; nunca se envia por correo. */
+export async function crearCuentaCliente(cliente, clave) {
   const rol = await Rol.findOne({ nombre: "Cliente" });
-  const clave = generarClave();
   const u = await Usuario.create({
     nombre: cliente.nombre, correo: cliente.correo, telefono: cliente.telefono, id_rol: rol._id,
     id_cliente: cliente._id, contrasena_hash: await bcrypt.hash(clave, 10), debe_cambiar_contrasena: false,
   });
-  await enviarClaveInicial(u, clave, true);
-  return { usuario: u, clave };
+  const ref = { id_cliente: cliente._id, id_usuario: u._id, tabla_referencia: "Usuarios_sistema", id_referencia: u._id };
+  await enviarCorreo({ para: u.correo, asunto: "LABFICAT: registro exitoso", titulo: "Registro exitoso",
+    parrafos: ["Su cuenta fue creada. Ya puede ingresar con su correo y la contraseña que escribió."],
+    boton: { texto: "Ingresar", url: urlSistema("#/login") }, tipo: "registro_cliente", ...ref });
+  await enviarCorreo({ para: labCorreo(), asunto: "LABFICAT: usuario nuevo", titulo: "Usuario nuevo",
+    parrafos: [`Se registró un usuario nuevo: <b>${esc(cliente.nombre)}</b>. Revise en la plataforma.`],
+    boton: { texto: "Abrir el sistema", url: urlSistema("#/clientes") }, tipo: "usuario_nuevo", incluirContacto: false, ...ref });
+  return u;
 }
 
-export async function enviarClaveInicial(u, clave, nueva) {
-  await enviarCorreo({
-    para: u.correo, asunto: "Su acceso al sistema de LABFICAT",
-    titulo: nueva ? "Su cuenta fue creada" : "Su clave de acceso",
-    parrafos: [`Ingrese con este correo y la siguiente contraseña: <b style="font-size:18px">${clave}</b>`,
-      "Puede cambiarla cuando quiera desde su perfil, o recuperarla con un código que enviamos a su correo."],
-    boton: { texto: "Ingresar al sistema", url: urlSistema("#/login") },
-    tipo: nueva ? "cuenta_creada" : "reenvio_clave", id_cliente: u.id_cliente, id_usuario: u._id, tabla_referencia: "Usuarios_sistema", id_referencia: u._id,
-  });
-}
-
-export async function regenerarClave(u) {
-  const clave = generarClave();
-  u.contrasena_hash = await bcrypt.hash(clave, 10); u.intentos_fallidos = 0; u.bloqueado_hasta = null;
-  await u.save();
-  await enviarClaveInicial(u, clave, false);
-  return clave;
-}
+const CAMPOS = ["nombre_contacto", "cargo", "direccion", "ciudad", "departamento"];
+export const datosCliente = (b) => ({
+  cedula_nit: String(b.cedula_nit || "").trim(), nombre: String(b.nombre || "").trim(), correo: String(b.correo || "").toLowerCase().trim(),
+  telefono: String(b.telefono || "").trim(), tipo_persona: b.tipo_persona === "juridica" ? "juridica" : "natural",
+  ...Object.fromEntries(CAMPOS.map((k) => [k, String(b[k] || "").trim()])),
+});
+export const buscarPorCedula = (cedula) => Cliente.findOne({ cedula_nit: String(cedula || "").trim() });

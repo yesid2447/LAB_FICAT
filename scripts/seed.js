@@ -1,6 +1,4 @@
-// npm run seed          -> roles, permisos, laboratorista administrador, tipologias, catalogo, plantilla, contador
-// npm run seed:demo     -> ademas crea la cotizacion de ejemplo 0039-2026V1 (Ingrid) como BORRADOR demo (sin enviar correos)
-// npm run seed:reset    -> BORRA las colecciones de esta fase y vuelve a sembrar (solo desarrollo)
+// npm run seed -> roles, permisos, laboratorista, Produccion, tipologias, catalogo, plantilla y contador (se puede repetir)
 import "dotenv/config";
 import fs from "fs";
 import path from "path";
@@ -8,27 +6,26 @@ import bcrypt from "bcryptjs";
 import mongoose from "mongoose";
 import { fileURLToPath } from "url";
 import { Rol, Permiso, RolPermiso, Usuario, Contador } from "../models/seguridad.js";
-import { Tipologia, Cliente, Solicitud, Plantilla, Servicio, Cotizacion, CotizacionServicio } from "../models/negocio.js";
+import { Tipologia, Cliente, Solicitud, Plantilla, Servicio, Cotizacion, CotizacionServicio , Cupon, Pago, PagoAlternativo } from "../models/negocio.js";
 import { guardarArchivo } from "../services/archivos.js";
 import { generarClave, hoyBogota } from "../helpers/utils.js";
 import { TEXTOS_0039, OBS_SERVICIO_TEXTO } from "../helpers/textosPlantilla.js";
-import { DATOS_DEMO } from "./datosDemo.js";
 
 const raiz = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
-const args = process.argv.slice(2);
 
 const PERMISOS = [
   ["clientes", "ver"], ["clientes", "editar"], ["solicitudes", "crear"], ["cotizaciones", "ver"], ["cotizaciones", "crear"], ["cotizaciones", "editar"],
-  ["cotizaciones", "enviar"], ["cotizaciones", "subir_firmada"], ["cotizaciones", "firmar"], ["catalogo", "administrar"], ["tipologias", "administrar"],
+  ["cotizaciones", "enviar"], ["cotizaciones", "subir_firmada"], ["cotizaciones", "firmar"], ["pagos", "ver"], ["pagos", "confirmar"], ["pagos", "registrar_cupon"], ["cupones", "ver"], ["cupones", "renovar"], ["cupones", "subir_cupon"], ["cupones", "revisar_cupon"], ["catalogo", "administrar"], ["tipologias", "administrar"],
   ["plantillas", "ver"], ["plantillas", "administrar"], ["usuarios", "crear_cuenta"], ["auditoria", "ver"], ["perfil", "editar_propio"],
   ["estado", "consultar_todo"], ["estado", "consultar_propio"],
 ];
-const TODOS_PERSONAL = PERMISOS.filter(([m, a]) => !(m === "cotizaciones" && a === "firmar") && a !== "consultar_propio");
+const TODOS_PERSONAL = PERMISOS.filter(([m, a]) => !(m === "cotizaciones" && a === "firmar") && a !== "consultar_propio" && a !== "subir_cupon");
 const ROLES = {
   "Laboratorista": { d: "Titular del laboratorio. Realiza todas las acciones.", p: TODOS_PERSONAL },
   "Companero de laboratorio": { d: "Compañero del laboratorista. Realiza todas las acciones.", p: TODOS_PERSONAL },
   "Recepcion": { d: "Atiende clientes y consulta cotizaciones.", p: [["clientes", "ver"], ["cotizaciones", "ver"], ["perfil", "editar_propio"], ["estado", "consultar_todo"]] },
   "Analista": { d: "Analiza muestras (fases posteriores).", p: [["perfil", "editar_propio"]] },
+  "Produccion": { d: "Produccion: unico rol que sube los cupones individuales.", p: [["cupones", "subir_cupon"], ["perfil", "editar_propio"]] },
   "Cliente": { d: "Cliente del laboratorio.", p: [["cotizaciones", "firmar"], ["perfil", "editar_propio"], ["estado", "consultar_propio"]] },
 };
 // Lista PROVISIONAL: reemplazar por las 12 tipologias oficiales de SENOVA (editables luego en RF-30).
@@ -45,11 +42,6 @@ const SERVICIOS = [
 
 await mongoose.connect(process.env.MONGO_URL);
 console.log("Conectado a MongoDB");
-if (args.includes("--reset")) {
-  for (const M of [Rol, Permiso, RolPermiso, Usuario, Contador, Tipologia, Cliente, Solicitud, Plantilla, Servicio, Cotizacion, CotizacionServicio]) await M.deleteMany({});
-  console.log("Colecciones de la fase 1 vaciadas");
-}
-
 // Permisos y roles
 for (const [modulo, accion] of PERMISOS) await Permiso.updateOne({ modulo, accion }, { $setOnInsert: { descripcion: `${modulo}: ${accion}` } }, { upsert: true });
 const permisos = await Permiso.find().lean();
@@ -95,25 +87,15 @@ else if (!(await Usuario.exists({ correo }))) {
 const anio = hoyBogota().slice(0, 4);
 await Contador.updateOne({ _id: `cotizacion-${anio}` }, { $setOnInsert: { seq: anio === "2026" ? 38 : 0 } }, { upsert: true });
 
-// Demo opcional
-if (args.includes("--demo")) {
-  const admin = await Usuario.findOne({ correo });
-  if (!admin) console.log("Cree primero el laboratorista (SEED_ADMIN_CORREO) para cargar la demo");
-  else if (await Cotizacion.exists({ es_demo: true })) console.log("La demo ya existe");
-  else {
-    const d = DATOS_DEMO, tip = await Tipologia.findOne({ nombre: "Empresas" });
-    const cli = await Cliente.create({ ...d.cliente, id_tipologia: tip._id, autoriza_tratamiento_datos: true });
-    const sol = await Solicitud.create({ id_cliente: cli._id, descripcion_necesidad: d.necesidad });
-    const { siguienteNumeroCotizacion } = await import("../services/consecutivo.js");
-    const numero = await siguienteNumeroCotizacion("2026");
-    const cot = await Cotizacion.create({
-      id_solicitud: sol._id, id_plantilla: plantilla._id, numero_cotizacion: numero, version: 1, estado: "borrador", es_demo: true,
-      fecha_emision: "2026-10-13", fecha_validez: "2026-12-31", plazo_entrega_dias_habiles: 15, elaborada_por: admin._id,
-      observaciones_propuesta: TEXTOS_0039.observacion_tercerizado, observaciones_servicio: OBS_SERVICIO_TEXTO, valor_total: 387800,
-    });
-    const cat = await Servicio.find().lean();
-    await CotizacionServicio.insertMany(d.items.map((i) => ({ ...i, id_cotizacion: cot._id, id_servicio: cat.find((s) => s.nombre === i.nombre_ensayo)._id })));
-    console.log(`Demo cargada: cotización ${numero}V1 (borrador, cliente sin cuenta, no se envió ningún correo)`);
-  }
+// Cuenta unica de Produccion: usuario = correo; clave inicial = el mismo correo (o PRODUCCION_CLAVE). Debe cambiarla al entrar.
+const correoProd = (process.env.PRODUCCION_CORREO || "").toLowerCase().trim();
+if (correoProd) {
+  await Usuario.updateMany({ id_rol: roles["Produccion"]._id, correo: { $ne: correoProd } }, { activo: false });
+  const existente = await Usuario.findOne({ correo: correoProd });
+  if (!existente) {
+    await Usuario.create({ nombre: "Producción", correo: correoProd, cargo: "Producción", id_rol: roles["Produccion"]._id, contrasena_hash: await bcrypt.hash(process.env.PRODUCCION_CLAVE || correoProd, 10), debe_cambiar_contrasena: true });
+    console.log(`Usuario de Producción creado: ${correoProd}`);
+  } else if (String(existente.id_rol) !== String(roles["Produccion"]._id)) console.log(`AVISO: ${correoProd} ya pertenece a otra cuenta; use otro PRODUCCION_CORREO`);
+  else await Usuario.updateOne({ _id: existente._id }, { activo: true });
 }
 await mongoose.disconnect();

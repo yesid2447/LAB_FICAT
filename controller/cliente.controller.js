@@ -1,8 +1,8 @@
+import { enviarCorreo, urlSistema } from "../services/correo.js";
 import { Cliente, Solicitud, Cotizacion, Tipologia } from "../models/negocio.js";
 import { Usuario } from "../models/seguridad.js";
 import { auditar } from "../helpers/auditoria.js";
 import { diferencias } from "../helpers/diff.js";
-import { regenerarClave } from "../services/cuentas.js";
 
 const CAMPOS_EDITABLES = ["nombre", "cedula_nit", "correo", "telefono", "direccion", "ciudad", "departamento", "cargo", "nombre_contacto", "id_tipologia", "tipo_usuario", "tipo_persona", "tiene_RUT", "estado"];
 const CAMPOS_CLIENTE = ["nombre", "telefono", "direccion", "ciudad", "departamento", "cargo", "nombre_contacto", "id_tipologia", "tipo_persona", "tiene_RUT"];
@@ -39,6 +39,8 @@ export const editar = async (req, res) => {
   const nuevo = {}; CAMPOS_EDITABLES.forEach((k) => { if (req.body[k] !== undefined) nuevo[k] = req.body[k]; });
   if (nuevo.id_tipologia && !(await Tipologia.exists({ _id: nuevo.id_tipologia }))) return res.status(400).json({ msg: "Tipología no válida" });
   const d = diferencias(c, nuevo, CAMPOS_EDITABLES);
+  if (nuevo.tipo_usuario && c.sena_vinculo && nuevo.tipo_usuario !== c.tipo_usuario) c.sena_estado = nuevo.tipo_usuario === "interno" ? "confirmado" : "rechazado";
+  else if (nuevo.tipo_usuario === "interno" && c.sena_estado === "pendiente") c.sena_estado = "confirmado";
   try { Object.assign(c, nuevo); c.fecha_ultima_interaccion = new Date(); await c.save(); }
   catch (e) { return res.status(e.code === 11000 ? 409 : 400).json({ msg: e.code === 11000 ? "Ya existe un cliente con esa cédula/NIT" : e.message }); }
   if (d.despues.correo) await Usuario.updateOne({ id_cliente: c._id }, { correo: c.correo });
@@ -72,11 +74,16 @@ export const miCliente = async (req, res) => {
   res.json(await Cliente.findById(req.usuario.id_cliente).lean());
 };
 
-/** El laboratorista genera una clave nueva y se envia por correo (la ve el laboratorista). */
-export const reenviarClave = async (req, res) => {
-  const u = await Usuario.findOne({ id_cliente: req.params.id });
-  if (!u) return res.status(404).json({ msg: "El cliente no tiene cuenta" });
-  const clave = await regenerarClave(u);
-  await auditar(req, { tipo_accion: "reenviar_clave", requerimiento: "RF-28", tabla_afectada: "Usuarios_sistema", id_registro: String(u._id), id_cliente: u.id_cliente });
-  res.json({ msg: "Clave nueva enviada al correo del cliente", clave_inicial: clave });
+
+/** Vinculos SENA declarados al registrarse y aun sin confirmar. */
+export const senaPendientes = async (req, res) => res.json(await Cliente.find({ sena_estado: "pendiente" }).select("nombre cedula_nit correo sena_vinculo").lean());
+export const senaDecidir = async (req, res) => {
+  const ok = req.body.confirmar === true;
+  const c = await Cliente.findOneAndUpdate({ _id: req.params.id, sena_estado: "pendiente" }, { sena_estado: ok ? "confirmado" : "rechazado", tipo_usuario: ok ? "interno" : "externo" }, { new: true });
+  if (!c) return res.status(409).json({ msg: "Este cliente no tiene un vínculo pendiente" });
+  await enviarCorreo({ para: c.correo, asunto: ok ? "LABFICAT: vínculo SENA confirmado" : "LABFICAT: vínculo SENA no confirmado", titulo: ok ? "Vínculo SENA confirmado" : "Vínculo SENA no confirmado",
+    parrafos: [ok ? "Su vínculo con el SENA fue confirmado. Sus servicios no tienen cobro." : "No se pudo confirmar su vínculo con el SENA; su servicio se cotiza como usuario externo. Comuníquese con el laboratorio si es un error."],
+    boton: { texto: "Ir al sistema", url: urlSistema("#/estado") }, tipo: "vinculo_sena", id_cliente: c._id, tabla_referencia: "Clientes", id_referencia: c._id });
+  await auditar(req, { tipo_accion: ok ? "confirmar_vinculo_sena" : "rechazar_vinculo_sena", requerimiento: "RF-04", tabla_afectada: "Clientes", id_registro: String(c._id), id_cliente: c._id });
+  res.json({ msg: ok ? "Vínculo confirmado" : "Queda como externo" });
 };

@@ -1,46 +1,38 @@
-import { Cotizacion, CotizacionServicio, Servicio, Solicitud, Cliente, Plantilla } from "../models/negocio.js";
-import { Usuario, CodigoVerificacion } from "../models/seguridad.js";
+import { despuesDeFirma } from "../services/seguimiento.js";
+import { Cotizacion, Solicitud, Cliente, Plantilla, Reclamo } from "../models/negocio.js";
+import { PLAZO_DIAS } from "../services/cupones.js";
+import { sinCobro, MSG_PENDIENTE } from "../services/sena.js";
+import { adjuntoCliente } from "../services/pdfClave.js";
+import { Usuario } from "../models/seguridad.js";
 import { auditar } from "../helpers/auditoria.js";
-import { sha256, ipDe, hoyBogota, generarCodigo6, hashCodigo } from "../helpers/utils.js";
-import { OBS_SERVICIO_TEXTO, TEXTOS_0039 } from "../helpers/textosPlantilla.js";
+import { sha256, ipDe, hoyBogota, esc } from "../helpers/utils.js";
 import { guardarArchivo, leerArchivo } from "../services/archivos.js";
 import { siguienteNumeroCotizacion } from "../services/consecutivo.js";
-import { generarPdfCotizacion } from "../services/cotizacionPdf.js";
+import { generarPdfCotizacion, imagenesCotizacion, hojaDe } from "../services/cotizacionPdf.js";
+import { construirHoja, normalizarHoja } from "../services/hoja.js";
+import { totalHoja } from "../public/js/hoja0039.js";
+import { labCorreo } from "../services/cuentas.js";
 import { enviarCorreo, urlSistema } from "../services/correo.js";
-import { crearCuentaCliente } from "../services/cuentas.js";
 
 const MEDIOS = ["presencial", "whatsapp", "correo", "otro"];
 const etiqueta = (c) => `${c.numero_cotizacion}V${c.version}`;
+const nombrePdf = (cot, firmada = false) => `Cotizacion ${etiqueta(cot)}${firmada ? " firmada" : ""}.pdf`;
+const adjunto = (cot, pdf, firmada = false) => [{ nombre: nombrePdf(cot, firmada), buffer: pdf }];
+const hayReclamo = (cot) => Reclamo.exists({ id_cotizacion: cot._id, estado: "abierto" });
+const MSG_RECLAMO = "Hay una solicitud de revisión abierta. Se puede firmar cuando el laboratorio responda.";
+
+/** Un solo aviso al laboratorio y uno al cliente, siempre con el PDF FIRMADO. (Produccion lo recibe desde crearCupon.) */
+async function avisarFirmada(cot, sol, pdf) {
+  const cliente = await Cliente.findById(sol.id_cliente).lean();
+  const comun = { adjuntos: adjunto(cot, pdf, true), tabla_referencia: "Cotizaciones", id_referencia: cot._id };
+  const boton = { texto: "Abrir en el sistema", url: urlSistema(`#/cotizacion/${cot._id}`) };
+  await enviarCorreo({ para: labCorreo(), asunto: `Cotización ${etiqueta(cot)} firmada`, titulo: "Cotización firmada", parrafos: [`La cotización <b>${etiqueta(cot)}</b> fue firmada. Se adjunta firmada.`], boton, tipo: "cotizacion_firmada", incluirContacto: false, ...comun });
+  const prot = await adjuntoCliente(nombrePdf(cot, true), pdf, cliente.cedula_nit);
+  await enviarCorreo({ para: cliente.correo, asunto: `LABFICAT: cotización ${etiqueta(cot)} firmada`, titulo: "Cotización firmada", parrafos: ["Su cotización fue firmada y la adjuntamos.", cliente.tipo_usuario === "interno" ? "" : `Coordine el pago con el laboratorio. Tiene ${PLAZO_DIAS} días calendario para hacerlo; en el sistema puede ver cuántos le quedan.`, prot.nota].filter(Boolean), boton, tipo: "cotizacion_firmada_cliente", id_cliente: cliente._id, tabla_referencia: "Cotizaciones", id_referencia: cot._id, adjuntos: prot.adjuntos });
+}
 
 /* ---------- utilidades ---------- */
 /** Arma las filas de Cotizacion_servicios copiando precio y metodo del catalogo (quedan congelados). */
-async function armarItems(itemsIn) {
-  if (!Array.isArray(itemsIn) || !itemsIn.length) throw new Error("Agregue al menos un ensayo a la cotización");
-  const ids = [...new Set(itemsIn.map((i) => String(i.id_servicio)))];
-  const cat = await Servicio.find({ _id: { $in: ids } }).lean();
-  const mapa = Object.fromEntries(cat.map((s) => [String(s._id), s]));
-  const usados = new Set();
-  return itemsIn.map((i) => {
-    const s = mapa[String(i.id_servicio)];
-    if (!s) throw new Error("Hay un ensayo que no existe en el catálogo");
-    if (!s.activo && !i._permitirInactivo) throw new Error(`El ensayo "${s.nombre}" no está disponible`);
-    const numero_item = Number(i.numero_item) || 1;
-    const llave = `${numero_item}-${s._id}`;
-    if (usados.has(llave)) throw new Error(`El ensayo "${s.nombre}" está repetido en el ítem ${numero_item}`);
-    usados.add(llave);
-    const cantidad = Number(i.cantidad), precio = i.precio_unitario !== undefined && i.precio_unitario !== "" ? Number(i.precio_unitario) : s.precio;
-    if (!(cantidad > 0) || !(precio >= 0)) throw new Error("Cantidad y valor unitario deben ser números válidos");
-    return {
-      numero_item, id_servicio: s._id, descripcion_item: i.descripcion_item || "Descripción de la muestra a ensayar",
-      cantidad, precio_unitario: precio, costo_ensayo: Math.round(cantidad * precio),
-      nombre_ensayo: s.nombre, codigo_referencia: i.codigo_referencia ?? s.codigo_referencia, unidad: i.unidad ?? s.unidad,
-      metodo: i.metodo ?? s.metodologia, tecnica: i.tecnica ?? s.tecnica, tercerizado: s.tercerizado, acreditado_res1619: s.acreditado_res1619,
-    };
-  });
-}
-const total = (filas) => filas.reduce((s, f) => s + f.costo_ensayo, 0);
-const obsPorDefecto = (filas) => (filas.some((f) => f.tercerizado) ? TEXTOS_0039.observacion_tercerizado : "");
-
 async function puedeVer(req, cot) {
   if (!req.usuario.esCliente) return true;
   if (cot.estado === "borrador") return false;
@@ -53,48 +45,55 @@ async function cargar(req, res, estados) {
   if (estados && !estados.includes(cot.estado)) { res.status(409).json({ msg: `La cotización está "${cot.estado}"; esta acción requiere: ${estados.join(" o ")}` }); return null; }
   return cot;
 }
-const tmpCampos = (b) => ({
-  fecha_validez: b.fecha_validez, plazo_entrega_dias_habiles: b.plazo_entrega_dias_habiles !== undefined ? Number(b.plazo_entrega_dias_habiles) : undefined,
-  observaciones_propuesta: b.observaciones_propuesta, observaciones_servicio: b.observaciones_servicio, alcance: b.alcance,
-});
-const limpiar = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
 
-/* ---------- RF-02: crear / editar ---------- */
+/* ---------- RF-02: crear / editar (hoja 0039) ---------- */
 export const crear = async (req, res) => {
-  const sol = await Solicitud.findById(req.body.id_solicitud);
+  const sol = await Solicitud.findById(req.body.id_solicitud).lean();
   if (!sol) return res.status(404).json({ msg: "Solicitud no encontrada" });
-  let filas;
-  try { filas = await armarItems(req.body.items); } catch (e) { return res.status(400).json({ msg: e.message }); }
+  const borrador = await Cotizacion.findOne({ id_solicitud: sol._id, estado: "borrador" });
+  if (await Cliente.exists({ _id: sol.id_cliente, sena_estado: "pendiente" })) return res.status(409).json({ msg: MSG_PENDIENTE });
+  if (borrador) return res.json(await detalle(borrador._id));
   const plantilla = await Plantilla.findOne({ codigo_formato: "CAT–ST–OC–F–002" }).sort({ version_formato: -1 });
-  if (!plantilla) return res.status(500).json({ msg: "Falta la plantilla 0039-2026V1. Ejecute npm run seed" });
+  if (!plantilla) return res.status(500).json({ msg: "Falta la plantilla 0039. Ejecute npm run seed" });
   const hoy = hoyBogota(), anio = hoy.slice(0, 4);
-  const numero = await siguienteNumeroCotizacion(anio);
   const cot = await Cotizacion.create({
-    id_solicitud: sol._id, id_plantilla: plantilla._id, numero_cotizacion: numero, version: 1, estado: "borrador",
-    fecha_emision: hoy, fecha_validez: req.body.fecha_validez || `${anio}-12-31`, plazo_entrega_dias_habiles: Number(req.body.plazo_entrega_dias_habiles) || 15,
-    observaciones_propuesta: req.body.observaciones_propuesta ?? obsPorDefecto(filas),
-    observaciones_servicio: req.body.observaciones_servicio ?? OBS_SERVICIO_TEXTO,
-    alcance: req.body.alcance, elaborada_por: req.usuario._id, valor_total: total(filas),
+    id_solicitud: sol._id, id_plantilla: plantilla._id, numero_cotizacion: await siguienteNumeroCotizacion(anio), version: 1, estado: "borrador",
+    fecha_emision: hoy, fecha_validez: `${anio}-12-31`, elaborada_por: req.usuario._id, valor_total: 0,
   });
-  await CotizacionServicio.insertMany(filas.map((f) => ({ ...f, id_cotizacion: cot._id })));
-  await auditar(req, { tipo_accion: "crear_cotizacion", requerimiento: "RF-02", tabla_afectada: "Cotizaciones", id_registro: String(cot._id), id_solicitud: sol._id, id_cliente: sol.id_cliente, valor_nuevo: { numero: etiqueta(cot), valor_total: cot.valor_total, items: filas.length } });
+  cot.hoja = await construirHoja({ cot: cot.toObject(), solicitud: sol, elaborador: req.usuario.toObject() });
+  await cot.save();
+  await auditar(req, { tipo_accion: "crear_cotizacion", requerimiento: "RF-02", tabla_afectada: "Cotizaciones", id_registro: String(cot._id), id_solicitud: sol._id, id_cliente: sol.id_cliente, valor_nuevo: { numero: etiqueta(cot) } });
   res.status(201).json(await detalle(cot._id));
 };
 
+export const obtenerHoja = async (req, res) => {
+  const cot = await cargar(req, res, ["borrador"]); if (!cot) return;
+  const sol = await Solicitud.findById(cot.id_solicitud).populate("id_cliente", "tipo_usuario").lean();
+  const interno = sol.id_cliente.tipo_usuario === "interno";
+  const h = await hojaDe(cot.toObject());
+  if (interno !== !!h.sinCobro) {   // cambio el tipo de cliente despues de crear el borrador
+    if (interno) sinCobro(h); else h.sinCobro = false;
+    cot.set({ hoja: h, valor_total: totalHoja(h) }); cot.markModified("hoja"); await cot.save();
+  }
+  const obj = cot.toObject();
+  res.json({ hoja: h, ...(await imagenesCotizacion(obj)) });
+};
+
+const esFecha = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s));
 export const actualizar = async (req, res) => {
   const cot = await cargar(req, res, ["borrador"]);
   if (!cot) return;
-  const antes = { valor_total: cot.valor_total, fecha_validez: cot.fecha_validez, plazo: cot.plazo_entrega_dias_habiles };
-  if (req.body.items) {
-    let filas; try { filas = await armarItems(req.body.items); } catch (e) { return res.status(400).json({ msg: e.message }); }
-    await CotizacionServicio.deleteMany({ id_cotizacion: cot._id });
-    await CotizacionServicio.insertMany(filas.map((f) => ({ ...f, id_cotizacion: cot._id })));
-    cot.valor_total = total(filas);
-    if (req.body.observaciones_propuesta === undefined && cot.observaciones_propuesta === undefined) cot.observaciones_propuesta = obsPorDefecto(filas);
-  }
-  Object.assign(cot, limpiar(tmpCampos(req.body)));
-  await cot.save();
-  await auditar(req, { tipo_accion: "editar_cotizacion", requerimiento: "RF-02", tabla_afectada: "Cotizaciones", id_registro: String(cot._id), id_solicitud: cot.id_solicitud, valor_anterior: antes, valor_nuevo: { valor_total: cot.valor_total, fecha_validez: cot.fecha_validez, plazo: cot.plazo_entrega_dias_habiles } });
+  const h = normalizarHoja(req.body.hoja, await hojaDe(cot.toObject()));
+  const m = /^(\d{3,6}-\d{4})V(\d{1,3})$/.exec(h.enc.numero.trim());
+  if (!m) return res.status(400).json({ msg: "El número de cotización debe tener la forma 0039-2026V1" });
+  const fecha = h.enc.fecha.trim(), validez = h.datos[5][1].trim();
+  if (!esFecha(fecha) || !esFecha(validez)) return res.status(400).json({ msg: "La fecha de emisión y la validez deben escribirse como AAAA-MM-DD" });
+  const antes = { numero: etiqueta(cot), valor_total: cot.valor_total };
+  cot.set({ hoja: h, numero_cotizacion: m[1], version: Number(m[2]), fecha_emision: fecha, fecha_validez: validez, valor_total: totalHoja(h), observaciones_propuesta: h.obsProp });
+  cot.markModified("hoja");
+  try { await cot.save(); }
+  catch (e) { if (e.code === 11000) return res.status(409).json({ msg: "Ya existe otra cotización con ese número y versión" }); throw e; }
+  await auditar(req, { tipo_accion: "editar_cotizacion", requerimiento: "RF-02", tabla_afectada: "Cotizaciones", id_registro: String(cot._id), id_solicitud: cot.id_solicitud, valor_anterior: antes, valor_nuevo: { numero: etiqueta(cot), valor_total: cot.valor_total } });
   res.json(await detalle(cot._id));
 };
 
@@ -102,24 +101,26 @@ export const actualizar = async (req, res) => {
 export const nuevaVersion = async (req, res) => {
   const cot = await cargar(req, res, ["enviada"]);
   if (!cot) return;
-  if (await Cotizacion.exists({ numero_cotizacion: cot.numero_cotizacion, version: { $gt: cot.version } })) return res.status(409).json({ msg: "Ya existe una versión más reciente" });
-  const filas = await CotizacionServicio.find({ id_cotizacion: cot._id }).lean();
+  const posterior = await Cotizacion.findOne({ numero_cotizacion: cot.numero_cotizacion, version: { $gt: cot.version } }).sort({ version: -1 });
+  if (posterior?.estado === "borrador") return res.json(await detalle(posterior._id));
+  if (posterior) return res.status(409).json({ msg: "Ya existe una versión más reciente" });
+  const hoja = JSON.parse(JSON.stringify(await hojaDe(cot.toObject())));
+  hoja.enc.numero = `${cot.numero_cotizacion}V${cot.version + 1}`;
+  hoja.enc.fecha = hoyBogota();
   const nueva = await Cotizacion.create({
     id_solicitud: cot.id_solicitud, id_plantilla: cot.id_plantilla, numero_cotizacion: cot.numero_cotizacion, version: cot.version + 1, estado: "borrador",
     fecha_emision: hoyBogota(), fecha_validez: cot.fecha_validez, plazo_entrega_dias_habiles: cot.plazo_entrega_dias_habiles,
-    observaciones_propuesta: cot.observaciones_propuesta, observaciones_servicio: cot.observaciones_servicio, alcance: cot.alcance,
-    elaborada_por: req.usuario._id, valor_total: cot.valor_total,
+    observaciones_propuesta: cot.observaciones_propuesta, alcance: cot.alcance, elaborada_por: req.usuario._id, valor_total: cot.valor_total, hoja,
   });
-  await CotizacionServicio.insertMany(filas.map(({ _id, id_cotizacion, ...r }) => ({ ...r, id_cotizacion: nueva._id })));
   await auditar(req, { tipo_accion: "nueva_version_cotizacion", requerimiento: "RF-02", tabla_afectada: "Cotizaciones", id_registro: String(nueva._id), id_solicitud: cot.id_solicitud, valor_anterior: { version: cot.version }, valor_nuevo: { version: nueva.version } });
   res.status(201).json(await detalle(nueva._id));
 };
 
 async function detalle(id) {
   const cot = await Cotizacion.findById(id).populate("elaborada_por", "nombre cargo").lean();
-  const items = await CotizacionServicio.find({ id_cotizacion: id }).sort({ numero_item: 1 }).lean();
   const sol = await Solicitud.findById(cot.id_solicitud).populate("id_cliente").lean();
-  return { ...cot, items, solicitud: sol, etiqueta: etiqueta(cot) };
+  const reclamos = await Reclamo.find({ id_solicitud: cot.id_solicitud }).sort({ fecha: 1 }).select("-atendido_por").lean();
+  return { ...cot, solicitud: sol, etiqueta: etiqueta(cot), reclamos };
 }
 export const obtener = async (req, res) => {
   const cot = await cargar(req, res); if (!cot) return;
@@ -139,13 +140,33 @@ export const listar = async (req, res) => {
   res.json(cots.map((c) => ({ ...c, etiqueta: etiqueta(c) })));
 };
 
+/** El cliente no pago a tiempo: la cotizacion queda bloqueada y se genera otra con NUMERO NUEVO (que puede tener V2, V3...). */
+export const nuevaCotizacion = async (req, res) => {
+  const cot = await cargar(req, res, ["bloqueada"]);
+  if (!cot) return;
+  const otra = await Cotizacion.findOne({ id_solicitud: cot.id_solicitud, numero_cotizacion: { $ne: cot.numero_cotizacion }, estado: { $in: ["borrador", "enviada", "firmada"] } }).sort({ _id: -1 });
+  if (otra) return res.json(await detalle(otra._id));
+  const hoy = hoyBogota(), anio = hoy.slice(0, 4);
+  const numero = await siguienteNumeroCotizacion(anio);
+  const validez = cot.fecha_validez >= hoy ? cot.fecha_validez : `${anio}-12-31`;
+  const hoja = JSON.parse(JSON.stringify(await hojaDe(cot.toObject())));
+  hoja.enc.numero = `${numero}V1`; hoja.enc.fecha = hoy; hoja.datos[5][1] = validez;
+  const nueva = await Cotizacion.create({
+    id_solicitud: cot.id_solicitud, id_plantilla: cot.id_plantilla, numero_cotizacion: numero, version: 1, estado: "borrador",
+    fecha_emision: hoy, fecha_validez: validez, plazo_entrega_dias_habiles: cot.plazo_entrega_dias_habiles,
+    observaciones_propuesta: cot.observaciones_propuesta, alcance: cot.alcance, elaborada_por: req.usuario._id, valor_total: cot.valor_total, hoja,
+  });
+  await auditar(req, { tipo_accion: "nueva_cotizacion_por_vencimiento", requerimiento: "RF-25", tabla_afectada: "Cotizaciones", id_registro: String(nueva._id), id_solicitud: cot.id_solicitud, valor_anterior: { numero: etiqueta(cot) }, valor_nuevo: { numero: etiqueta(nueva) } });
+  res.status(201).json(await detalle(nueva._id));
+};
+
 /* ---------- PDF ---------- */
 export const verPdf = async (req, res) => {
   const cot = await cargar(req, res); if (!cot) return;
-  let buf = cot.estado === "firmada" ? await leerArchivo(cot.pdf_firmado) : cot.estado === "borrador" ? null : await leerArchivo(cot.pdf_enviado);
+  let buf = ["firmada", "bloqueada"].includes(cot.estado) ? await leerArchivo(cot.pdf_firmado) : cot.estado === "borrador" ? null : await leerArchivo(cot.pdf_enviado);
   if (!buf && cot.estado === "reemplazada") buf = await leerArchivo(cot.pdf_enviado);
   if (!buf) buf = await generarPdfCotizacion(cot._id); // borrador: vista previa en vivo
-  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="Cotizacion_${etiqueta(cot)}.pdf"`, "Cache-Control": "no-store" });
+  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="${nombrePdf(cot, ["firmada", "bloqueada"].includes(cot.estado))}"`, "Cache-Control": "no-store" });
   res.send(buf);
 };
 
@@ -154,33 +175,43 @@ export const enviar = async (req, res) => {
   const cot = await cargar(req, res, ["borrador"]); if (!cot) return;
   const sol = await Solicitud.findById(cot.id_solicitud);
   const cliente = await Cliente.findById(sol.id_cliente).lean();
-  const filas = await CotizacionServicio.find({ id_cotizacion: cot._id }).lean();
-  if (!filas.length) return res.status(400).json({ msg: "La cotización no tiene ensayos" });
-  let cuentaCliente = await Usuario.findOne({ id_cliente: cliente._id });
-  let claveNueva = null;
-  if (!cuentaCliente) { const c = await crearCuentaCliente(await Cliente.findById(cliente._id)); cuentaCliente = c.usuario; claveNueva = c.clave; }
+  const hoja = await hojaDe(cot.toObject());
+  if (!hoja.items.some((i) => i.filas.some((x) => x.ensayo.trim()))) return res.status(400).json({ msg: "Agregue al menos un ensayo a la cotización" });
+  if (await Cotizacion.exists({ numero_cotizacion: cot.numero_cotizacion, estado: "firmada" })) return res.status(409).json({ msg: "El cliente ya firmó una versión de esta cotización; no se puede enviar otra" });
+  if (!cot.hoja) { cot.hoja = hoja; await cot.save(); }
+  if (cliente.sena_estado === "pendiente") return res.status(409).json({ msg: MSG_PENDIENTE });
+  const cuentaCliente = await Usuario.findOne({ id_cliente: cliente._id });
 
   const pdf = await generarPdfCotizacion(cot._id);
   cot.pdf_enviado = await guardarArchivo(pdf, `Cotizacion_${etiqueta(cot)}.pdf`, "application/pdf", { id_cotizacion: String(cot._id), tipo: "enviada", sha256: sha256(pdf) });
-  cot.snapshot = { enviada_el: new Date(), cliente, items: filas, valor_total: cot.valor_total, fecha_emision: cot.fecha_emision, fecha_validez: cot.fecha_validez, plazo_entrega_dias_habiles: cot.plazo_entrega_dias_habiles, observaciones_propuesta: cot.observaciones_propuesta, observaciones_servicio: cot.observaciones_servicio, sha256_pdf: sha256(pdf) };
+  cot.snapshot = { enviada_el: new Date(), cliente, hoja, valor_total: cot.valor_total, fecha_emision: cot.fecha_emision, fecha_validez: cot.fecha_validez, plazo_entrega_dias_habiles: cot.plazo_entrega_dias_habiles, observaciones_propuesta: cot.observaciones_propuesta, observaciones_servicio: cot.observaciones_servicio, sha256_pdf: sha256(pdf) };
   cot.estado = "enviada"; cot.fecha_envio = new Date();
   await cot.save();
   await Cotizacion.updateMany({ numero_cotizacion: cot.numero_cotizacion, version: { $lt: cot.version }, estado: "enviada" }, { estado: "reemplazada" });
   await Cliente.updateOne({ _id: cliente._id }, { fecha_ultima_interaccion: new Date() });
 
+  const actualizada = cot.version > 1;
+  if (actualizada) await Reclamo.updateMany({ id_solicitud: sol._id, estado: "abierto" }, { estado: "actualizado", atendido_por: req.usuario._id, fecha_atencion: new Date() });
+  const prot = await adjuntoCliente(nombrePdf(cot), pdf, cliente.cedula_nit);
   const n = await enviarCorreo({
-    para: cliente.correo, asunto: `Su cotización ${etiqueta(cot)} está disponible - LABFICAT`, titulo: "Tiene una cotización para revisar",
-    parrafos: [`LABFICAT preparó la cotización <b>${etiqueta(cot)}</b>. Ingrese al sistema para verla, firmarla o descargarla.`],
+    para: cliente.correo,
+    asunto: actualizada ? `LABFICAT: cotización actualizada ${etiqueta(cot)}` : `Su cotización ${etiqueta(cot)} está disponible - LABFICAT`,
+    titulo: actualizada ? "Cotización actualizada" : "Tiene una cotización para revisar",
+    parrafos: [actualizada ? `LABFICAT actualizó su cotización. La versión vigente es <b>${etiqueta(cot)}</b>; es la que debe revisar y firmar.` : `LABFICAT preparó la cotización <b>${etiqueta(cot)}</b>. Ingrese al sistema para verla, firmarla o descargarla.`, prot.nota],
     boton: { texto: "Ver mi cotización", url: urlSistema(`#/cotizacion/${cot._id}`) },
-    tipo: "envio_cotizacion", id_cliente: cliente._id, id_usuario: cuentaCliente._id, tabla_referencia: "Cotizaciones", id_referencia: cot._id,
+    tipo: "envio_cotizacion", adjuntos: prot.adjuntos, id_cliente: cliente._id, id_usuario: cuentaCliente?._id, tabla_referencia: "Cotizaciones", id_referencia: cot._id,
   });
+  await enviarCorreo({ para: labCorreo(), asunto: `LABFICAT: cotización ${etiqueta(cot)} enviada con éxito`, titulo: "Envío exitoso",
+    parrafos: [n.estado_envio === "fallido" ? `La cotización ${etiqueta(cot)} quedó registrada, pero el correo al cliente falló.` : `La cotización <b>${etiqueta(cot)}</b> fue enviada al cliente. Se adjunta la copia enviada.`],
+    tipo: "envio_cotizacion_laboratorio", adjuntos: adjunto(cot, pdf), incluirContacto: false, tabla_referencia: "Cotizaciones", id_referencia: cot._id });
   await auditar(req, { tipo_accion: "enviar_cotizacion", requerimiento: "RF-03", tabla_afectada: "Cotizaciones", id_registro: String(cot._id), id_solicitud: sol._id, id_cliente: cliente._id, valor_anterior: { estado: "borrador" }, valor_nuevo: { estado: "enviada", correo: n.estado_envio } });
-  res.json({ msg: n.estado_envio === "fallido" ? "Cotización marcada como enviada, pero el correo falló. Reintente o avise al cliente" : "Cotización enviada al cliente", correo: n.estado_envio, clave_inicial: claveNueva, cotizacion: await detalle(cot._id) });
+  res.json({ msg: n.estado_envio === "fallido" ? "Cotización marcada como enviada, pero el correo falló. Reintente o avise al cliente" : "Cotización enviada al cliente", correo: n.estado_envio, cotizacion: await detalle(cot._id) });
 };
 
 /* ---------- RF-03: aceptacion presencial u otro medio (sube el laboratorista) ---------- */
 export const subirFirmada = async (req, res) => {
   const cot = await cargar(req, res, ["enviada"]); if (!cot) return;
+  if (await hayReclamo(cot)) return res.status(409).json({ msg: MSG_RECLAMO });
   if (!req.file) return res.status(400).json({ msg: "Adjunte el PDF de la cotización firmada" });
   if (req.file.buffer.slice(0, 5).toString() !== "%PDF-") return res.status(400).json({ msg: "El archivo no es un PDF válido" });
   if (!MEDIOS.includes(req.body.medio_aceptacion)) return res.status(400).json({ msg: `Indique el medio de aceptación: ${MEDIOS.join(", ")}` });
@@ -190,47 +221,55 @@ export const subirFirmada = async (req, res) => {
   if (!r) return res.status(409).json({ msg: "La cotización ya fue firmada" });
   const sol = await Solicitud.findById(cot.id_solicitud).lean();
   await Cliente.updateOne({ _id: sol.id_cliente }, { fecha_ultima_interaccion: new Date() });
+  await despuesDeFirma(sol, r._id, new Date());
   await auditar(req, { tipo_accion: "subir_cotizacion_firmada", requerimiento: "RF-03", tabla_afectada: "Cotizaciones", id_registro: String(cot._id), id_solicitud: sol._id, id_cliente: sol.id_cliente, valor_anterior: { estado: "enviada" }, valor_nuevo: { estado: "firmada", medio_aceptacion: req.body.medio_aceptacion, sha256: hash } });
+  await avisarFirmada(r, sol, req.file.buffer);
   res.json({ msg: "Cotización firmada registrada", cotizacion: await detalle(cot._id) });
 };
 
-/* ---------- RF-03: firma digital propia (codigo por correo + firma dibujada) ---------- */
-export const solicitarCodigo = async (req, res) => {
+/* ---------- Reclamos (solicitud de revision) ---------- */
+export const reclamar = async (req, res) => {
   const cot = await cargar(req, res, ["enviada"]); if (!cot) return;
-  const ultimo = await CodigoVerificacion.findOne({ tipo: "firma", id_usuario: req.usuario._id, id_cotizacion: cot._id }).sort({ creado: -1 });
-  if (ultimo && Date.now() - ultimo.creado < 60000) return res.status(429).json({ msg: "Espere un minuto antes de pedir otro código" });
-  await CodigoVerificacion.deleteMany({ tipo: "firma", id_usuario: req.usuario._id, id_cotizacion: cot._id });
-  const codigo = generarCodigo6();
-  const cv = new CodigoVerificacion({ tipo: "firma", id_usuario: req.usuario._id, id_cotizacion: cot._id, codigo_hash: "x", expira: new Date(Date.now() + 10 * 60000), borrar_en: new Date(Date.now() + 3600000) });
-  cv.codigo_hash = hashCodigo(codigo, cv._id); await cv.save();
-  await enviarCorreo({
-    para: req.usuario.correo, asunto: "Código para firmar su cotización - LABFICAT", titulo: "Código de verificación",
-    parrafos: [`Su código para firmar la cotización ${etiqueta(cot)} es: <b style="font-size:22px;letter-spacing:3px">${codigo}</b>`, "Vence en 10 minutos y permite 3 intentos. Si usted no lo pidió, ignore este mensaje."],
-    tipo: "codigo_firma", id_cliente: req.usuario.id_cliente, id_usuario: req.usuario._id, tabla_referencia: "Cotizaciones", id_referencia: cot._id, incluirContacto: false,
-  });
-  await auditar(req, { tipo_accion: "solicitar_codigo_firma", requerimiento: "RF-03", tabla_afectada: "Cotizaciones", id_registro: String(cot._id), id_cliente: req.usuario.id_cliente });
-  res.json({ msg: "Enviamos un código de 6 dígitos a su correo. Vence en 10 minutos" });
+  if (!req.usuario.esCliente) return res.status(403).json({ msg: "Solo el cliente puede solicitar una revisión" });
+  const texto = String(req.body.texto || "").trim();
+  if (texto.length < 5 || texto.length > 1000) return res.status(400).json({ msg: "Explique qué quiere que se revise (5 a 1000 caracteres)" });
+  if (await hayReclamo(cot)) return res.status(409).json({ msg: "Ya tiene una solicitud de revisión pendiente" });
+  const sol = await Solicitud.findById(cot.id_solicitud).lean();
+  const cliente = await Cliente.findById(sol.id_cliente).lean();
+  await Reclamo.create({ id_cotizacion: cot._id, id_solicitud: sol._id, id_cliente: cliente._id, etiqueta: etiqueta(cot), texto });
+  await Cliente.updateOne({ _id: cliente._id }, { fecha_ultima_interaccion: new Date() });
+  const boton = { texto: "Abrir en el sistema", url: urlSistema(`#/cotizacion/${cot._id}`) };
+  const comun = { boton, tabla_referencia: "Cotizaciones", id_referencia: cot._id };
+  await enviarCorreo({ ...comun, para: cliente.correo, asunto: `LABFICAT: solicitud de revisión recibida (${etiqueta(cot)})`, titulo: "Solicitud de revisión enviada con éxito", parrafos: [`El laboratorio revisará la cotización <b>${etiqueta(cot)}</b>. Mientras tanto no es necesario firmarla.`], tipo: "reclamo_cliente", id_cliente: cliente._id });
+  await enviarCorreo({ ...comun, para: labCorreo(), asunto: `LABFICAT: solicitud de revisión de ${etiqueta(cot)}`, titulo: "Nueva solicitud de revisión", parrafos: [`${esc(cliente.nombre)} pide revisar la cotización <b>${etiqueta(cot)}</b>:`, esc(texto)], tipo: "reclamo_laboratorio", incluirContacto: false });
+  await auditar(req, { tipo_accion: "crear_reclamo", requerimiento: "RF-03", tabla_afectada: "Cotizaciones", id_registro: String(cot._id), id_solicitud: sol._id, id_cliente: cliente._id });
+  res.status(201).json({ msg: "Solicitud de revisión enviada con éxito" });
 };
 
-export const verificarCodigo = async (req, res) => {
+/** El laboratorio responde sin cambiar la cotizacion: el cliente puede firmar o reclamar otra vez. */
+export const responderReclamo = async (req, res) => {
   const cot = await cargar(req, res, ["enviada"]); if (!cot) return;
-  const cv = await CodigoVerificacion.findOne({ tipo: "firma", id_usuario: req.usuario._id, id_cotizacion: cot._id, usado: false }).sort({ creado: -1 });
-  if (!cv || cv.expira < new Date()) return res.status(400).json({ msg: "El código venció. Pida uno nuevo" });
-  if (cv.intentos >= 3) return res.status(400).json({ msg: "Superó los 3 intentos. Pida un código nuevo" });
-  if (cv.codigo_hash !== hashCodigo(String(req.body.codigo || "").trim(), cv._id)) {
-    cv.intentos += 1; await cv.save();
-    await auditar(req, { tipo_accion: "verificar_codigo_firma", resultado: "denegado", requerimiento: "RF-03", tabla_afectada: "Cotizaciones", id_registro: String(cot._id), detalle: `intento ${cv.intentos} de 3` });
-    return res.status(400).json({ msg: cv.intentos >= 3 ? "Superó los 3 intentos. Pida un código nuevo" : `Código incorrecto. Le quedan ${3 - cv.intentos} intento(s)` });
-  }
-  cv.verificado = true; cv.expira_firma = new Date(Date.now() + 15 * 60000); await cv.save();
-  await auditar(req, { tipo_accion: "verificar_codigo_firma", requerimiento: "RF-03", tabla_afectada: "Cotizaciones", id_registro: String(cot._id) });
-  res.json({ msg: "Código verificado. Dibuje su firma", valido_hasta: cv.expira_firma });
+  const respuesta = String(req.body.respuesta || "").trim();
+  if (respuesta.length < 5 || respuesta.length > 1000) return res.status(400).json({ msg: "Escriba la explicación (5 a 1000 caracteres)" });
+  const r = await Reclamo.findOneAndUpdate({ id_cotizacion: cot._id, estado: "abierto" }, { estado: "respondido", respuesta, atendido_por: req.usuario._id, fecha_atencion: new Date() });
+  if (!r) return res.status(409).json({ msg: "No hay una solicitud de revisión abierta" });
+  const cliente = await Cliente.findById(r.id_cliente).lean();
+  await enviarCorreo({ para: cliente.correo, asunto: `LABFICAT: respuesta a su solicitud de revisión (${etiqueta(cot)})`, titulo: "Respuesta del laboratorio",
+    parrafos: [`Sobre la cotización <b>${etiqueta(cot)}</b>:`, esc(respuesta), "La cotización no cambió. Puede firmarla o solicitar otra revisión."],
+    boton: { texto: "Ver mi cotización", url: urlSistema(`#/cotizacion/${cot._id}`) }, tipo: "respuesta_reclamo", id_cliente: cliente._id, tabla_referencia: "Cotizaciones", id_referencia: cot._id });
+  await auditar(req, { tipo_accion: "responder_reclamo", requerimiento: "RF-03", tabla_afectada: "Cotizaciones", id_registro: String(cot._id), id_solicitud: cot.id_solicitud, id_cliente: r.id_cliente });
+  res.json({ msg: "Respuesta enviada al cliente" });
+};
+
+export const reclamosAbiertos = async (req, res) => {
+  if (req.usuario.esCliente) return res.status(403).json({ msg: "No autorizado" });
+  res.json(await Reclamo.find({ estado: "abierto" }).sort({ fecha: 1 }).populate("id_cliente", "nombre").lean());
 };
 
 export const firmar = async (req, res) => {
   const cot = await cargar(req, res, ["enviada"]); if (!cot) return;
-  const cv = await CodigoVerificacion.findOne({ tipo: "firma", id_usuario: req.usuario._id, id_cotizacion: cot._id, verificado: true, usado: false });
-  if (!cv || !cv.expira_firma || cv.expira_firma < new Date()) return res.status(403).json({ msg: "Verifique primero el código enviado a su correo" });
+  if (cot.fecha_validez < hoyBogota()) return res.status(409).json({ msg: "La cotización venció. Pida al laboratorio una nueva versión." });
+  if (await hayReclamo(cot)) return res.status(409).json({ msg: MSG_RECLAMO });
   const { firma_png, nombre, cc, acepta } = req.body;
   if (acepta !== true) return res.status(400).json({ msg: "Debe aceptar las condiciones de la oferta" });
   const m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(String(firma_png || ""));
@@ -240,7 +279,7 @@ export const firmar = async (req, res) => {
   if (!/^[0-9A-Za-z.\-]{5,20}$/.test(String(cc || "").trim())) return res.status(400).json({ msg: "Escriba su C.C. o NIT (5 a 20 caracteres)" });
 
   const fecha = new Date();
-  const pdf = await generarPdfCotizacion(cot._id, { firmaCliente: png, acepta: { nombre: nombre.trim(), cc: cc.trim() }, desdeSnapshot: true });
+  const pdf = await generarPdfCotizacion(cot._id, { firmaCliente: png, acepta: { nombre: nombre.trim(), cc: cc.trim() } });
   const hash = sha256(pdf);
   const idFirma = await guardarArchivo(png, `firma_${etiqueta(cot)}.png`, "image/png", { id_cotizacion: String(cot._id) });
   const idPdf = await guardarArchivo(pdf, `Cotizacion_${etiqueta(cot)}_firmada.pdf`, "application/pdf", { id_cotizacion: String(cot._id), tipo: "firmada_digital", sha256: hash });
@@ -249,13 +288,11 @@ export const firmar = async (req, res) => {
     nombre_firmante: nombre.trim(), cc_firmante: cc.trim(), dispositivo_ip: ipDe(req), dispositivo: String(req.headers["user-agent"] || "").slice(0, 300),
   }, { new: true });
   if (!r) return res.status(409).json({ msg: "La cotización ya fue firmada" });
-  cv.usado = true; await cv.save();
   const sol = await Solicitud.findById(cot.id_solicitud).lean();
   await Cliente.updateOne({ _id: sol.id_cliente }, { fecha_ultima_interaccion: fecha });
+  await despuesDeFirma(sol, r._id, new Date());
   await auditar(req, { tipo_accion: "firmar_cotizacion", requerimiento: "RF-03", tabla_afectada: "Cotizaciones", id_registro: String(cot._id), id_solicitud: sol._id, id_cliente: sol.id_cliente, valor_anterior: { estado: "enviada" }, valor_nuevo: { estado: "firmada", medio: "digital", sha256: hash, fecha_hora_firma: fecha }, canal_origen: "web" });
-  // Aviso al laboratorista que elaboro la cotizacion
-  const elab = await Usuario.findById(cot.elaborada_por).lean();
-  if (elab) await enviarCorreo({ para: elab.correo, asunto: `Cotización ${etiqueta(cot)} firmada`, titulo: "Un cliente firmó su cotización", parrafos: [`La cotización <b>${etiqueta(cot)}</b> fue firmada digitalmente.`], boton: { texto: "Abrir en el sistema", url: urlSistema(`#/cotizacion/${cot._id}`) }, tipo: "cotizacion_firmada", id_usuario: elab._id, tabla_referencia: "Cotizaciones", id_referencia: cot._id, incluirContacto: false });
+  await avisarFirmada(r, sol, pdf);
   res.json({ msg: "Cotización firmada correctamente", sha256: hash, cotizacion: await detalle(cot._id) });
 };
 
