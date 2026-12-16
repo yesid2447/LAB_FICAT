@@ -7,6 +7,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import dbConnection from "./database.js";
 import rutas from "./routes/index.js";
+import { iniciarTareas } from "./services/seguimiento.js";
 
 dotenv.config();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -43,7 +44,7 @@ class Server {
       res.status(500).json({ msg: "Ocurrió un error en el servidor" });
     });
   }
-  async conexionBd() { await dbConnection(); }
+  async conexionBd() { await dbConnection(); iniciarTareas(); }
   listen() { this.app.listen(this.port, () => console.log(`Servidor en http://localhost:${this.port}`)); }
 }
 export default Server;

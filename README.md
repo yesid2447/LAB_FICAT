@@ -6,7 +6,6 @@
 npm install
 cp .env.example .env      # complete MONGO_URL, JWT_SECRET (16+ caracteres), SEED_ADMIN_CORREO y, opcional, SEED_ADMIN_CLAVE y Gmail
 npm run seed              # roles, permisos, laboratorista, tipologías, catálogo (5 ensayos), plantilla 0039-2026V1, contador
-npm run seed:demo         # (opcional) crea la cotización demo 0039-2026V1 de Ingrid como borrador, sin enviar correos
 npm start                 # http://localhost:4500
 ```
 - Si no define `SEED_ADMIN_CLAVE`, el seed genera una y la muestra **una sola vez**.
@@ -35,18 +34,11 @@ Sesión: JWT en cookie `httpOnly` (`secure` en producción, `sameSite=lax`). Con
 
 ## Colecciones y campos que NO están en el modelo (decisiones a revisar)
 - **Contadores** y **Codigos_verificacion** (técnicas; códigos con hash y vencen solos por TTL). Archivos en GridFS (`archivos.files/.chunks`).
-- `Cotizaciones`: se agregaron `snapshot`, `pdf_enviado`, `hash_pdf`, `dispositivo`, `es_demo`; estado extra `reemplazada`. `numero_cotizacion` guarda `0039-2026` y `version` el número (V1 = 1).
+- `Cotizaciones`: se agregaron `snapshot`, `pdf_enviado`, `hash_pdf`, `dispositivo`; estado extra `reemplazada`. `numero_cotizacion` guarda `0039-2026` y `version` el número (V1 = 1).
 - `Notificaciones`: se agregaron `asunto` y `error`; se quitó `id_grupo_envio`. `Clientes`: `autoriza_tratamiento_datos`. `Auditoria_acciones`: se mantienen `accion` y `detalle`.
 - **Horario** (L–V 8–12 y 2–5, hora Colombia): se aplica a las escrituras del personal solo con `HORARIO_ESTRICTO=true` (apagado por defecto para poder probar).
 
 ## Consecutivo
-`npm run seed` deja el contador de 2026 en 38 → la primera cotización es la **0039**. `seed:demo` la usa para el ejemplo de Ingrid, así que la siguiente real sale **0040**. Sin demo, la primera real será 0039-2026V1.
-
-## Comparación del PDF con el original
-`docs/comparacion_lado_a_lado.png` (izquierda original, derecha generado) y `docs/muestra_0039-2026V1.pdf`. Se regenera con `npm run comparar-pdf /ruta/0039-2026V1.pdf` (no necesita base de datos). El diseño y los textos son idénticos, incluidas sus particularidades («Reponsable», «Hidròlisis», menciones a WhatsApp, pago antes del informe). Diferencias menores: tipografía de reemplazo (Carlito en lugar de Calibri) y pequeñas variaciones de altura de filas. `docs/ejemplo_firmada.pdf` muestra una cotización de 2 ítems firmada digitalmente.
-
-## Pruebas
-Con el servidor y una base local corriendo: `E2E_LOG=/ruta/log_del_servidor node scripts/e2e.mjs` (flujo completo: 32 verificaciones; usa los datos del seed).
 
 ## Pendiente para la fase 2 (desde «¿Cliente firma?»)
 RF-20/RF-21 (sin continuar y seguimiento), RF-04 (interno/externo), RF-05 a RF-08 (cupones, pagos, semáforo, alertas diarias, Pagos_alternativos), RF-32/33/34, RF-24 y de ahí en adelante (muestras, análisis, informes, reclamaciones). Tareas diarias (cron) para avisos. Tablas aún sin crear: Cupones, Pagos, Pagos_alternativos, Muestras y siguientes.
@@ -57,3 +49,9 @@ RF-20/RF-21 (sin continuar y seguimiento), RF-04 (interno/externo), RF-05 a RF-0
 3. El prompt decía horario 8–6; se aplicó el que usted confirmó (8–12 y 2–5).
 4. Los documentos (.md, recorrido, diagrama) aún mencionan tres canales; conviene actualizarlos a «solo correo».
 5. Los ZIP de OneDrive (F-001/F-002/F-003) y los .docx no se usaron: son de fases posteriores.
+
+## Plazos, registro y primer ingreso
+- `SEGUNDOS_POR_DIA`: 86400 en operación oficial; 60 para ver cada día como un minuto.
+- Avisos de pago los días 1, 3 y 5 desde la firma; al pasar el día 5 vence. Recordatorio de cupón cada 72 horas.
+- Cada cliente se registra en `#/registro` y escribe su contraseña.
+- Producción ingresa con su correo como clave inicial y debe cambiarla.
